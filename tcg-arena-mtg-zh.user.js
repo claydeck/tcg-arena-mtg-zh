@@ -1,14 +1,12 @@
 // ==UserScript==
 // @name         TCG Arena MTG 中文卡图替换 (MTGCH)
 // @namespace    https://github.com/claydeck/tcg-arena-mtg-zh
-// @version      1.0.0
-// @description  通过 MTGCH (大学院废墟) v2 API 将 tcg-arena.fr 上的万智牌卡图替换为简体中文卡图；支持双面牌、异画自动回退、IndexedDB 持久化缓存、速率限制与快捷键临时预览英文。
+// @version      1.1.0
+// @description  通过 MTGCH (大学院废墟) v2 批量 API 将 tcg-arena.fr 上的万智牌卡图快速替换为简体中文卡图；支持双面牌、异画自动回退、IndexedDB 持久化缓存与快捷键临时预览英文。
 // @author       claydeck
 // @license      MIT
 // @homepageURL  https://github.com/claydeck/tcg-arena-mtg-zh
 // @supportURL   https://github.com/claydeck/tcg-arena-mtg-zh/issues
-// @downloadURL  https://raw.githubusercontent.com/claydeck/tcg-arena-mtg-zh/main/tcg-arena-mtg-zh.user.js
-// @updateURL    https://raw.githubusercontent.com/claydeck/tcg-arena-mtg-zh/main/tcg-arena-mtg-zh.user.js
 // @match        https://tcg-arena.fr/*
 // @connect      mtgch.com
 // @grant        GM_xmlhttpRequest
@@ -25,20 +23,24 @@
   // 1. Constants & Settings
   // =========================================================================
   const API_BASE = 'https://mtgch.com/api/v2';
-  const DB_NAME = 'tcg_arena_mtgch_zhs_cache_v1';
+  const DB_NAME = 'tcg_arena_mtgch_zhs_cache_v2';
   const DB_STORE = 'cards';
 
   const CACHE_TTL_OK_MS = 30 * 24 * 60 * 60 * 1000; // 30 days for valid Chinese images
   const CACHE_TTL_EMPTY_MS = 3 * 24 * 60 * 60 * 1000; // 3 days for cards without Chinese images
 
-  // Rate limit: MTGCH /api/v2/card allows 120 req/min/IP.
-  // Keep steady-state around 90 req/min (1.5 req/s) with a small burst for snappy UX.
-  const MAX_CONCURRENT = 3;
-  const BURST_CAPACITY = 6;
-  const REFILL_PER_SEC = 1.5;
+  // Batch & Rate limit config:
+  // MTGCH /api/v2/result allows 60 req/min/IP; 20 cards/req => up to 1,200 cards/min.
+  const BATCH_SIZE = 20;
+  const BATCH_DEBOUNCE_MS = 100;
+  const MAX_CONCURRENT_HTTP = 2;
+  const BURST_TOKENS = 4;
+  const REFILL_PER_SEC = 0.85; // ~51 req/min steady-state, safely below 60 req/min
 
   const SCRYFALL_IMG_RE =
-    /^https?:\/\/cards\.scryfall\.io\/(small|normal|large|png|border_crop)\/(front|back)\/[0-9a-f]\/[0-9a-f]\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(jpg|png|webp)(?:\?.*)?$/i;
+    /^https?:\/\/cards\.scryfall\.io\/(small|normal|large|png|border_crop)\/(front|back)\/[0-9a-f]\/[0-9a-f]\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(jpg|jpeg|png|webp)(?:\?.*)?$/i;
+
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   const DEFAULT_SETTINGS = {
     enabled: true,
@@ -72,11 +74,10 @@
   const settings = loadSettings();
 
   // =========================================================================
-  // 2. IndexedDB Cache Layer + Memory Cache
+  // 2. IndexedDB + Memory Cache Layer
   // =========================================================================
   const memCache = new Map(); // scryfallId -> CacheRecord
-  const inFlight = new Map(); // scryfallId -> Promise<CacheRecord | null>
-  const cooldownUntil = new Map(); // scryfallId -> timestamp (for transient errors)
+  const cooldownUntil = new Map(); // scryfallId -> timestamp (transient failures only)
 
   let dbPromise = null;
   let cachedCount = 0;
@@ -97,26 +98,39 @@
     return dbPromise;
   }
 
-  async function dbGet(id) {
+  async function dbGetMany(ids) {
+    const out = new Map();
+    if (!ids.length) return out;
     try {
       const db = await openDB();
-      return await new Promise((resolve) => {
+      await new Promise((resolve) => {
         const tx = db.transaction(DB_STORE, 'readonly');
-        const req = tx.objectStore(DB_STORE).get(id);
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
+        const store = tx.objectStore(DB_STORE);
+        for (const id of ids) {
+          const req = store.get(id);
+          req.onsuccess = () => {
+            if (req.result) out.set(id, req.result);
+          };
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
       });
     } catch (_) {
-      return null;
+      // ignore
     }
+    return out;
   }
 
-  async function dbPut(record) {
+  async function dbPutMany(records) {
+    if (!records.length) return;
     try {
       const db = await openDB();
       await new Promise((resolve) => {
         const tx = db.transaction(DB_STORE, 'readwrite');
-        tx.objectStore(DB_STORE).put(record);
+        const store = tx.objectStore(DB_STORE);
+        for (const rec of records) {
+          store.put(rec);
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       });
@@ -168,17 +182,15 @@
   }
 
   // =========================================================================
-  // 3. HTTP Client (GM_xmlhttpRequest) & Rate-Limited Priority Queue
+  // 3. Paced HTTP Client (GM_xmlhttpRequest) with 429 Auto-Retry
   // =========================================================================
-  function gmGetJson(url) {
+  function gmGetJsonRaw(url) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET',
         url,
-        headers: {
-          Accept: 'application/json',
-        },
-        timeout: 15000,
+        headers: { Accept: 'application/json' },
+        timeout: 20000,
         onload(res) {
           let json = null;
           try {
@@ -210,102 +222,103 @@
     return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
   }
 
-  // Token bucket + priority queue
-  let tokens = BURST_CAPACITY;
+  let tokens = BURST_TOKENS;
   let lastRefill = Date.now();
-  let activeRequests = 0;
+  let activeHttp = 0;
   let globalBackoffUntil = 0;
-  let rateLimitHits = 0;
-  let queueTimer = null;
-  const requestQueue = []; // Array<{ id, priority, run, resolve, imgs: Set<HTMLImageElement> }>
+  let consecutive429 = 0;
+  let httpTimer = null;
+  const httpQueue = []; // Array<{ url, priority, retries, resolve }>
 
   function refillTokens() {
     const now = Date.now();
     const elapsedSec = (now - lastRefill) / 1000;
     if (elapsedSec > 0) {
-      tokens = Math.min(BURST_CAPACITY, tokens + elapsedSec * REFILL_PER_SEC);
+      tokens = Math.min(BURST_TOKENS, tokens + elapsedSec * REFILL_PER_SEC);
       lastRefill = now;
     }
   }
 
-  function scheduleQueueDrain(delayMs) {
-    if (queueTimer) return;
-    queueTimer = setTimeout(() => {
-      queueTimer = null;
-      drainQueue();
+  function scheduleHttpDrain(delayMs) {
+    if (httpTimer) return;
+    httpTimer = setTimeout(() => {
+      httpTimer = null;
+      drainHttpQueue();
     }, Math.max(50, delayMs));
   }
 
-  function drainQueue() {
+  function drainHttpQueue() {
     updateUIStats();
-    if (requestQueue.length === 0) return;
+    if (httpQueue.length === 0) return;
 
     const now = Date.now();
     if (now < globalBackoffUntil) {
-      scheduleQueueDrain(globalBackoffUntil - now);
+      scheduleHttpDrain(globalBackoffUntil - now);
       return;
     }
 
     refillTokens();
 
-    while (activeRequests < MAX_CONCURRENT && tokens >= 1 && requestQueue.length > 0) {
-      // Pick highest priority task that still has at least one connected <img>
-      let pickIdx = -1;
-      let bestPriority = -Infinity;
-      for (let i = 0; i < requestQueue.length; i++) {
-        const task = requestQueue[i];
-        // Prune disconnected images from task
-        for (const img of task.imgs) {
-          if (!img.isConnected) task.imgs.delete(img);
-        }
-        if (task.imgs.size === 0) {
-          // Nobody on screen needs this card right now -> cancel cleanly
-          requestQueue.splice(i, 1);
-          inFlight.delete(task.id);
-          task.resolve(null);
-          i--;
-          continue;
-        }
-        if (task.priority > bestPriority) {
-          bestPriority = task.priority;
-          pickIdx = i;
-        }
+    while (activeHttp < MAX_CONCURRENT_HTTP && tokens >= 1 && httpQueue.length > 0) {
+      let bestIdx = 0;
+      for (let i = 1; i < httpQueue.length; i++) {
+        if (httpQueue[i].priority > httpQueue[bestIdx].priority) bestIdx = i;
       }
-
-      if (pickIdx === -1) break;
-
-      const task = requestQueue.splice(pickIdx, 1)[0];
+      const job = httpQueue.splice(bestIdx, 1)[0];
       tokens -= 1;
-      activeRequests += 1;
+      activeHttp += 1;
       updateUIStats();
 
-      task
-        .run()
+      gmGetJsonRaw(job.url)
         .then((res) => {
-          if (res && res.__retryAfter && task.retries < 2) {
-            task.retries += 1;
-            requestQueue.push(task);
-            scheduleQueueDrain(res.__retryAfter - Date.now());
+          if (res.status === 429 || res.status === 503) {
+            consecutive429 += 1;
+            const waitMs =
+              parseRetryAfterMs(res.headers) ||
+              Math.min(25000, 2500 * Math.pow(2, Math.min(consecutive429 - 1, 3)));
+            globalBackoffUntil = Date.now() + waitMs;
+            if (job.retries < 4) {
+              job.retries += 1;
+              httpQueue.push(job);
+              scheduleHttpDrain(waitMs);
+              return;
+            }
+          } else if (res.status >= 200 && res.status < 500) {
+            consecutive429 = 0;
+          }
+          job.resolve(res);
+        })
+        .catch(() => {
+          if (job.retries < 2) {
+            job.retries += 1;
+            httpQueue.push(job);
+            scheduleHttpDrain(1500);
             return;
           }
-          task.resolve(res && res.__retryAfter ? null : res);
+          job.resolve({ status: 0, headers: '', data: null });
         })
-        .catch(() => task.resolve(null))
         .finally(() => {
-          activeRequests -= 1;
+          activeHttp -= 1;
           updateUIStats();
-          drainQueue();
+          drainHttpQueue();
         });
     }
 
-    if (requestQueue.length > 0 && activeRequests < MAX_CONCURRENT) {
+    if (httpQueue.length > 0 && activeHttp < MAX_CONCURRENT_HTTP) {
       const waitMs = Math.ceil(((1 - tokens) / REFILL_PER_SEC) * 1000);
-      scheduleQueueDrain(waitMs);
+      scheduleHttpDrain(waitMs);
     }
   }
 
+  function pacedGetJson(url, priority = 50) {
+    return new Promise((resolve) => {
+      httpQueue.push({ url, priority, retries: 0, resolve });
+      drainHttpQueue();
+    });
+  }
+
   // =========================================================================
-  // 4. MTGCH API Parsing & Lookup
+  // 4. MTGCH Parsing & Batch Resolution Engine
   // =========================================================================
   function pickUris(obj) {
     if (!obj || typeof obj !== 'object') return null;
@@ -320,6 +333,28 @@
     return typeof url === 'string' && url.includes('/zhs/');
   }
 
+  function extractFaceUrisFromResultItem(item) {
+    if (!item || typeof item !== 'object') return { front: null, back: null };
+
+    let front = pickUris(item.zhs_image_uris);
+    if (!front && isZhsUrl(item.zhs_image_url)) {
+      front = { small: item.zhs_image_url, normal: item.zhs_image_url, large: item.zhs_image_url };
+    }
+
+    let back = null;
+    if (Array.isArray(item.other_faces) && item.other_faces.length > 0) {
+      const f1 = item.other_faces[0];
+      if (f1) {
+        back = pickUris(f1.zhs_image_uris);
+        if (!back && isZhsUrl(f1.zhs_image_url)) {
+          back = { small: f1.zhs_image_url, normal: f1.zhs_image_url, large: f1.zhs_image_url };
+        }
+      }
+    }
+
+    return { front, back };
+  }
+
   function findZhsInVersions(versions, isDfc) {
     let fallbackFront = null;
     let fallbackBack = null;
@@ -328,16 +363,12 @@
     for (const v of versions) {
       if (!v || !v.has_zhs_image) continue;
       if (!fallbackFront && v.image_uris) {
-        const candidate = v.image_uris.normal || v.image_uris.large || v.image_uris.small;
-        if (isZhsUrl(candidate)) {
-          fallbackFront = pickUris(v.image_uris);
-        }
+        const c = v.image_uris.normal || v.image_uris.large || v.image_uris.small;
+        if (isZhsUrl(c)) fallbackFront = pickUris(v.image_uris);
       }
       if (isDfc && !fallbackBack && v.back_image_uris) {
-        const candidate = v.back_image_uris.normal || v.back_image_uris.large || v.back_image_uris.small;
-        if (isZhsUrl(candidate)) {
-          fallbackBack = pickUris(v.back_image_uris);
-        }
+        const c = v.back_image_uris.normal || v.back_image_uris.large || v.back_image_uris.small;
+        if (isZhsUrl(c)) fallbackBack = pickUris(v.back_image_uris);
       }
       if (fallbackFront && (!isDfc || fallbackBack)) break;
     }
@@ -345,20 +376,13 @@
     return { fallbackFront, fallbackBack };
   }
 
-  async function fetchCardFromMTGCH(scryfallId) {
+  // Fallback single-card lookup (used only when an ID wasn't returned by /api/v2/result)
+  async function fetchSingleCardFallback(scryfallId, priority) {
     const url = `${API_BASE}/card?scryfall_id=${encodeURIComponent(scryfallId)}&view=1`;
-    const res = await gmGetJson(url);
+    const res = await pacedGetJson(url, priority);
 
-    if (res.status === 429) {
-      rateLimitHits += 1;
-      const retryMs = parseRetryAfterMs(res.headers) || Math.min(30000, 4000 * Math.pow(2, rateLimitHits - 1));
-      globalBackoffUntil = Date.now() + retryMs;
-      console.warn(`[TCG Arena MTGCH] 429 rate limited; backing off ${retryMs}ms`);
-      return { __retryAfter: globalBackoffUntil };
-    }
-
-    if (res.status === 404) {
-      const rec = {
+    if (res.status === 404 || res.status === 422) {
+      return {
         id: scryfallId,
         status: 'not_found',
         exactFront: null,
@@ -368,57 +392,30 @@
         cardName: '',
         updatedAt: Date.now(),
       };
-      memCache.set(scryfallId, rec);
-      await dbPut(rec);
-      return rec;
     }
 
     if (res.status !== 200 || !res.data || typeof res.data !== 'object') {
-      cooldownUntil.set(scryfallId, Date.now() + 20000);
+      cooldownUntil.set(scryfallId, Date.now() + 15000);
       return null;
     }
 
-    rateLimitHits = 0;
     const data = res.data;
     const isDfc = Boolean(data.is_dfc) || (Array.isArray(data.faces) && data.faces.length > 1);
-
-    let exactFront = null;
-    let exactBack = null;
-    if (Array.isArray(data.faces)) {
-      if (data.faces[0] && data.faces[0].zhs_image_uris) {
-        exactFront = pickUris(data.faces[0].zhs_image_uris);
-      }
-      if (data.faces[1] && data.faces[1].zhs_image_uris) {
-        exactBack = pickUris(data.faces[1].zhs_image_uris);
-      }
-    }
-
+    const exactFront = Array.isArray(data.faces) && data.faces[0] ? pickUris(data.faces[0].zhs_image_uris) : null;
+    const exactBack = Array.isArray(data.faces) && data.faces[1] ? pickUris(data.faces[1].zhs_image_uris) : null;
     let { fallbackFront, fallbackBack } = findZhsInVersions(data.versions, isDfc);
 
-    // Edge case: card has >50 printings and none of the first 50 had a Chinese image.
-    const needFallbackFront = !exactFront && !fallbackFront;
-    const needFallbackBack = isDfc && !exactBack && !fallbackBack;
-    if (
-      (needFallbackFront || needFallbackBack) &&
-      data.oracle_id &&
-      typeof data.versions_total === 'number' &&
-      Array.isArray(data.versions) &&
-      data.versions_total > data.versions.length
-    ) {
-      try {
-        const vRes = await gmGetJson(`${API_BASE}/versions?oracle_id=${encodeURIComponent(data.oracle_id)}`);
-        if (vRes.status === 200 && Array.isArray(vRes.data)) {
-          const extra = findZhsInVersions(vRes.data, isDfc);
-          if (!fallbackFront && extra.fallbackFront) fallbackFront = extra.fallbackFront;
-          if (!fallbackBack && extra.fallbackBack) fallbackBack = extra.fallbackBack;
-        }
-      } catch (_) {
-        // ignore secondary lookup failures
+    if ((!exactFront && !fallbackFront) && data.oracle_id && data.versions_total > (data.versions?.length || 0)) {
+      const vRes = await pacedGetJson(`${API_BASE}/versions?oracle_id=${encodeURIComponent(data.oracle_id)}`, priority);
+      if (vRes.status === 200 && Array.isArray(vRes.data)) {
+        const extra = findZhsInVersions(vRes.data, isDfc);
+        if (!fallbackFront && extra.fallbackFront) fallbackFront = extra.fallbackFront;
+        if (!fallbackBack && extra.fallbackBack) fallbackBack = extra.fallbackBack;
       }
     }
 
     const hasAny = Boolean(exactFront || exactBack || fallbackFront || fallbackBack);
-    const rec = {
+    return {
       id: scryfallId,
       status: hasAny ? 'ok' : 'none',
       exactFront,
@@ -428,56 +425,246 @@
       cardName: data.primary_name || data.faces?.[0]?.name_zhs || data.faces?.[0]?.name || '',
       updatedAt: Date.now(),
     };
-
-    memCache.set(scryfallId, rec);
-    await dbPut(rec);
-    return rec;
   }
 
-  async function resolveCardRecord(scryfallId, img, priority) {
-    // 1. Memory cache
-    const mem = memCache.get(scryfallId);
-    if (isRecordFresh(mem)) return mem;
+  // Batch collector & deduplication (synchronous before any await!)
+  const inFlightIds = new Set(); // scryfallIds currently queued/checking DB/fetching
+  const pendingHigh = new Set(); // high-priority scryfallIds waiting for debounce flush
+  const pendingLow = new Set(); // normal-priority scryfallIds waiting for debounce flush
+  let batchDebounceTimer = null;
 
-    // 2. IndexedDB cache
-    const stored = await dbGet(scryfallId);
-    if (isRecordFresh(stored)) {
-      memCache.set(scryfallId, stored);
-      return stored;
-    }
-
-    // 3. Cooldown after transient error
+  function enqueueCardId(scryfallId, highPriority) {
+    if (!UUID_RE.test(scryfallId)) return;
+    if (isRecordFresh(memCache.get(scryfallId))) return;
     const cd = cooldownUntil.get(scryfallId);
-    if (cd && Date.now() < cd) return null;
+    if (cd && Date.now() < cd) return;
 
-    // 4. Deduplicate in-flight requests
-    if (inFlight.has(scryfallId)) {
-      const existingTask = requestQueue.find((t) => t.id === scryfallId);
-      if (existingTask) {
-        if (img) existingTask.imgs.add(img);
-        if (priority > existingTask.priority) existingTask.priority = priority;
+    if (inFlightIds.has(scryfallId)) {
+      if (highPriority && pendingLow.has(scryfallId)) {
+        pendingLow.delete(scryfallId);
+        pendingHigh.add(scryfallId);
       }
-      return inFlight.get(scryfallId);
+      return;
     }
 
-    const promise = new Promise((resolve) => {
-      const imgs = new Set();
-      if (img) imgs.add(img);
-      requestQueue.push({
-        id: scryfallId,
-        priority,
-        retries: 0,
-        imgs,
-        run: () => fetchCardFromMTGCH(scryfallId),
-        resolve,
-      });
-      drainQueue();
-    }).finally(() => {
-      inFlight.delete(scryfallId);
-    });
+    inFlightIds.add(scryfallId);
+    if (highPriority) {
+      pendingHigh.add(scryfallId);
+    } else {
+      pendingLow.add(scryfallId);
+    }
 
-    inFlight.set(scryfallId, promise);
-    return promise;
+    updateUIStats();
+
+    if (pendingHigh.size + pendingLow.size >= BATCH_SIZE) {
+      if (batchDebounceTimer) {
+        clearTimeout(batchDebounceTimer);
+        batchDebounceTimer = null;
+      }
+      flushPendingIds();
+    } else if (!batchDebounceTimer) {
+      batchDebounceTimer = setTimeout(() => {
+        batchDebounceTimer = null;
+        flushPendingIds();
+      }, BATCH_DEBOUNCE_MS);
+    }
+  }
+
+  async function flushPendingIds() {
+    if (pendingHigh.size === 0 && pendingLow.size === 0) return;
+
+    const highList = Array.from(pendingHigh);
+    const lowList = Array.from(pendingLow);
+    pendingHigh.clear();
+    pendingLow.clear();
+
+    const ordered = [...highList, ...lowList];
+    const highSet = new Set(highList);
+
+    // 1. Check IndexedDB in a single fast transaction
+    const storedMap = await dbGetMany(ordered);
+    const needFetchHigh = [];
+    const needFetchLow = [];
+
+    for (const id of ordered) {
+      const rec = storedMap.get(id);
+      if (isRecordFresh(rec)) {
+        memCache.set(id, rec);
+        inFlightIds.delete(id);
+        applyRecordToMatchingImages(id, rec);
+      } else if (highSet.has(id)) {
+        needFetchHigh.push(id);
+      } else {
+        needFetchLow.push(id);
+      }
+    }
+
+    updateUIStats();
+
+    // 2. Chunk into batches of BATCH_SIZE and fetch via /api/v2/result
+    const chunks = [];
+    for (let i = 0; i < needFetchHigh.length; i += BATCH_SIZE) {
+      chunks.push({ ids: needFetchHigh.slice(i, i + BATCH_SIZE), priority: 80 });
+    }
+    for (let i = 0; i < needFetchLow.length; i += BATCH_SIZE) {
+      chunks.push({ ids: needFetchLow.slice(i, i + BATCH_SIZE), priority: 40 });
+    }
+
+    for (const chunk of chunks) {
+      fetchBatchFromMTGCH(chunk.ids, chunk.priority);
+    }
+  }
+
+  async function fetchBatchFromMTGCH(ids, priority) {
+    if (!ids.length) return;
+    const recordsToSave = [];
+
+    try {
+      const q = ids.map((id) => `scryfall_id:${id}`).join(' OR ');
+      const url = `${API_BASE}/result?q=${encodeURIComponent(q)}&include_extras=true&unique=id&view=1&page_size=50`;
+      const res = await pacedGetJson(url, priority);
+
+      if (res.status !== 200 || !res.data || !Array.isArray(res.data.items)) {
+        // Batch failed (e.g. unexpected 400 or server hiccup): fallback per-card
+        console.warn(`[TCG Arena MTGCH] Batch query returned HTTP ${res.status}; falling back per-card.`);
+        for (const id of ids) {
+          const rec = await fetchSingleCardFallback(id, priority);
+          if (rec) {
+            memCache.set(id, rec);
+            recordsToSave.push(rec);
+            applyRecordToMatchingImages(id, rec);
+          }
+          inFlightIds.delete(id);
+        }
+        await dbPutMany(recordsToSave);
+        updateUIStats();
+        return;
+      }
+
+      const byId = new Map();
+      for (const item of res.data.items) {
+        if (item && typeof item.id === 'string') {
+          byId.set(item.id.toLowerCase(), item);
+        }
+      }
+
+      // Build initial records & collect oracle_ids needing Chinese fallback printing
+      const draftById = new Map();
+      const missingIds = [];
+      const oracleFallbackNeeded = new Map(); // oracleId -> Set<scryfallId>
+
+      for (const id of ids) {
+        const item = byId.get(id);
+        if (!item) {
+          missingIds.push(id);
+          continue;
+        }
+
+        const isDfc = Boolean(item.is_double_faced) || (Array.isArray(item.other_faces) && item.other_faces.length > 0);
+        const { front: exactFront, back: exactBack } = extractFaceUrisFromResultItem(item);
+
+        const draft = {
+          id,
+          oracleId: item.oracle_id || '',
+          isDfc,
+          exactFront,
+          exactBack,
+          fallbackFront: null,
+          fallbackBack: null,
+          cardName: item.name_zhs || item.name_atomic || item.name || '',
+        };
+        draftById.set(id, draft);
+
+        // If exact printing already has what we need, apply immediately for instant visual feedback!
+        if (exactFront && (!isDfc || exactBack)) {
+          const rec = {
+            id,
+            status: 'ok',
+            exactFront,
+            exactBack,
+            fallbackFront: null,
+            fallbackBack: null,
+            cardName: draft.cardName,
+            updatedAt: Date.now(),
+          };
+          memCache.set(id, rec);
+          recordsToSave.push(rec);
+          inFlightIds.delete(id);
+          applyRecordToMatchingImages(id, rec);
+          draftById.delete(id);
+        } else if (draft.oracleId && UUID_RE.test(draft.oracleId)) {
+          if (!oracleFallbackNeeded.has(draft.oracleId)) {
+            oracleFallbackNeeded.set(draft.oracleId, new Set());
+          }
+          oracleFallbackNeeded.get(draft.oracleId).add(id);
+        }
+      }
+
+      // Step 2: Single batch oracle_id fallback for any cards whose exact printing had no Chinese image
+      if (oracleFallbackNeeded.size > 0) {
+        const oracleIds = Array.from(oracleFallbackNeeded.keys());
+        const oq = oracleIds.map((oid) => `oracle_id:${oid}`).join(' OR ');
+        const fallbackUrl = `${API_BASE}/result?q=${encodeURIComponent(oq)}&include_extras=true&unique=oracle_id&prefer=default,chinese&view=1&page_size=50`;
+        const fRes = await pacedGetJson(fallbackUrl, priority);
+
+        if (fRes.status === 200 && fRes.data && Array.isArray(fRes.data.items)) {
+          for (const item of fRes.data.items) {
+            if (!item || !item.oracle_id) continue;
+            const targetIds = oracleFallbackNeeded.get(item.oracle_id);
+            if (!targetIds) continue;
+            const { front, back } = extractFaceUrisFromResultItem(item);
+            for (const tid of targetIds) {
+              const draft = draftById.get(tid);
+              if (!draft) continue;
+              if (!draft.fallbackFront && front) draft.fallbackFront = front;
+              if (!draft.fallbackBack && back) draft.fallbackBack = back;
+            }
+          }
+        }
+      }
+
+      // Finalize remaining drafts
+      for (const [id, draft] of draftById.entries()) {
+        const hasAny = Boolean(draft.exactFront || draft.exactBack || draft.fallbackFront || draft.fallbackBack);
+        const rec = {
+          id,
+          status: hasAny ? 'ok' : 'none',
+          exactFront: draft.exactFront,
+          exactBack: draft.exactBack,
+          fallbackFront: draft.fallbackFront,
+          fallbackBack: draft.fallbackBack,
+          cardName: draft.cardName,
+          updatedAt: Date.now(),
+        };
+        memCache.set(id, rec);
+        recordsToSave.push(rec);
+        inFlightIds.delete(id);
+        applyRecordToMatchingImages(id, rec);
+      }
+
+      // Step 3: For any scryfall_id not returned by /api/v2/result, fall back to /api/v2/card
+      for (const id of missingIds) {
+        const rec = await fetchSingleCardFallback(id, priority);
+        if (rec) {
+          memCache.set(id, rec);
+          recordsToSave.push(rec);
+          applyRecordToMatchingImages(id, rec);
+        }
+        inFlightIds.delete(id);
+      }
+
+      await dbPutMany(recordsToSave);
+    } catch (err) {
+      console.warn('[TCG Arena MTGCH] Batch error:', err);
+      for (const id of ids) {
+        if (inFlightIds.has(id)) {
+          cooldownUntil.set(id, Date.now() + 10000);
+          inFlightIds.delete(id);
+        }
+      }
+    } finally {
+      updateUIStats();
+    }
   }
 
   // =========================================================================
@@ -485,6 +672,7 @@
   // =========================================================================
   let isAltPeeking = false;
   let replacedOnPage = 0;
+  let totalCardsOnPage = 0;
 
   function isPlayPage() {
     return /^\/play(?:\/|$)/i.test(location.pathname);
@@ -524,13 +712,12 @@
     return uris.normal || uris.large || uris.small;
   }
 
-  function computePriority(img) {
-    // High priority on /play and enlarged previews; medium for visible deck builder cards
-    if (isPlayPage()) {
-      const rect = img.getBoundingClientRect();
-      return rect.width >= 260 ? 100 : 80;
-    }
-    return 40;
+  function isHighPriorityImg(img) {
+    if (isPlayPage()) return true;
+    // Decklist cards are always high priority even if scrolled slightly below fold
+    if (img.closest && img.closest('[id^="decklist-"], .card-element')) return true;
+    const rect = img.getBoundingClientRect();
+    return rect.width > 0 && rect.top < window.innerHeight + 300 && rect.bottom > -300;
   }
 
   function attachErrorFallback(img) {
@@ -542,26 +729,28 @@
       if (applied && orig && img.src === applied) {
         img.dataset.mtgchFailedSrc = applied;
         img.src = orig;
+        recountReplaced();
       }
     });
   }
 
-  function applyRecordToImg(img, rec, expectedOrigSrc) {
-    if (!img.isConnected) return;
-    if (img.dataset.mtgchOrigSrc !== expectedOrigSrc) return;
+  function applyRecordToImg(img, rec) {
+    if (!img || !img.isConnected) return;
+    const origSrc = img.dataset.mtgchOrigSrc;
+    if (!origSrc) return;
 
     const side = img.dataset.mtgchSide || 'front';
     const origSize = img.dataset.mtgchSize || 'normal';
     const zhUrl = selectChineseUrl(rec, side, origSize);
 
     if (!zhUrl || img.dataset.mtgchFailedSrc === zhUrl) {
-      if (img.src !== expectedOrigSrc) img.src = expectedOrigSrc;
+      if (img.src !== origSrc) img.src = origSrc;
       delete img.dataset.mtgchAppliedSrc;
       return;
     }
 
     if (!isActiveOnCurrentRoute() || isAltPeeking) {
-      if (img.src !== expectedOrigSrc) img.src = expectedOrigSrc;
+      if (img.src !== origSrc) img.src = origSrc;
       return;
     }
 
@@ -571,10 +760,17 @@
     if (img.src !== zhUrl) {
       img.src = zhUrl;
     }
+  }
+
+  function applyRecordToMatchingImages(scryfallId, rec) {
+    const imgs = document.querySelectorAll(`img[data-mtgch-card-id="${scryfallId}"]`);
+    for (const img of imgs) {
+      applyRecordToImg(img, rec);
+    }
     recountReplaced();
   }
 
-  function processImgNow(img) {
+  function processImg(img) {
     if (!img || img.tagName !== 'IMG') return;
 
     const currentSrc = img.getAttribute('src') || img.src || '';
@@ -615,65 +811,20 @@
 
     if (!isActiveOnCurrentRoute() || isAltPeeking) return;
 
-    // Fast path: in-memory cache hit -> swap synchronously with zero flicker
+    // Fast path: in-memory cache hit -> swap synchronously
     const mem = memCache.get(parsed.id);
     if (isRecordFresh(mem)) {
-      applyRecordToImg(img, mem, currentSrc);
+      applyRecordToImg(img, mem);
       return;
     }
 
-    const priority = computePriority(img);
-    resolveCardRecord(parsed.id, img, priority).then((rec) => {
-      if (rec) applyRecordToImg(img, rec, currentSrc);
-    });
+    enqueueCardId(parsed.id, isHighPriorityImg(img));
   }
 
-  // Use IntersectionObserver outside /play so browsing 30k+ cards in /deck only queries visible cards
-  const visibilityObserver = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) {
-          const img = entry.target;
-          visibilityObserver.unobserve(img);
-          processImgNow(img);
-        }
-      }
-    },
-    { rootMargin: '250px 0px' }
-  );
-
-  function scheduleImg(img) {
-    if (!img || img.tagName !== 'IMG') return;
-    const currentSrc = img.getAttribute('src') || img.src || '';
-
-    // Always inspect immediately on /play, or if already cached in memory, or if currently showing our Chinese image
-    if (isPlayPage()) {
-      processImgNow(img);
-      return;
-    }
-
-    const parsed = parseScryfallUrl(currentSrc);
-    if (!parsed) {
-      processImgNow(img);
-      return;
-    }
-
-    if (isRecordFresh(memCache.get(parsed.id))) {
-      processImgNow(img);
-      return;
-    }
-
-    visibilityObserver.observe(img);
-  }
-
-  function scanAllImages(forceImmediate = false) {
+  function scanAllImages() {
     const imgs = document.querySelectorAll('img');
     for (const img of imgs) {
-      if (forceImmediate) {
-        processImgNow(img);
-      } else {
-        scheduleImg(img);
-      }
+      processImg(img);
     }
     recountReplaced();
   }
@@ -692,9 +843,9 @@
 
       const mem = memCache.get(id);
       if (isRecordFresh(mem)) {
-        applyRecordToImg(img, mem, orig);
+        applyRecordToImg(img, mem);
       } else {
-        scheduleImg(img);
+        enqueueCardId(id, isHighPriorityImg(img));
       }
     }
     recountReplaced();
@@ -705,35 +856,39 @@
     if (recountTimer) return;
     recountTimer = setTimeout(() => {
       recountTimer = null;
-      const imgs = document.querySelectorAll('img[data-mtgch-applied-src]');
-      let count = 0;
-      for (const img of imgs) {
-        if (img.src === img.dataset.mtgchAppliedSrc) count++;
+      const tracked = document.querySelectorAll('img[data-mtgch-orig-src]');
+      let replaced = 0;
+      for (const img of tracked) {
+        if (img.dataset.mtgchAppliedSrc && img.src === img.dataset.mtgchAppliedSrc) {
+          replaced += 1;
+        }
       }
-      replacedOnPage = count;
+      totalCardsOnPage = tracked.length;
+      replacedOnPage = replaced;
       updateUIStats();
-    }, 150);
+    }, 120);
   }
 
   // =========================================================================
-  // 6. DOM MutationObserver, SPA Route Hooks & Alt-Peek Shortcut
+  // 6. DOM MutationObserver, Safety Sweep, SPA Route Hooks & Alt-Peek
   // =========================================================================
   const domObserver = new MutationObserver((mutations) => {
     for (const m of mutations) {
       if (m.type === 'attributes' && m.target && m.target.tagName === 'IMG') {
-        scheduleImg(m.target);
+        processImg(m.target);
       } else if (m.type === 'childList') {
         for (const node of m.addedNodes) {
           if (node.nodeType !== Node.ELEMENT_NODE) continue;
           if (node.tagName === 'IMG') {
-            scheduleImg(node);
+            processImg(node);
           } else if (node.querySelectorAll) {
             const imgs = node.querySelectorAll('img');
-            for (const img of imgs) scheduleImg(img);
+            for (const img of imgs) processImg(img);
           }
         }
       }
     }
+    recountReplaced();
   });
 
   function hookRouteChanges() {
@@ -742,7 +897,8 @@
       if (location.pathname === lastPath) return;
       lastPath = location.pathname;
       reapplyAllTrackedImages();
-      setTimeout(() => scanAllImages(false), 300);
+      setTimeout(scanAllImages, 250);
+      setTimeout(scanAllImages, 1000);
       updateUIStats();
     };
 
@@ -786,6 +942,17 @@
     window.addEventListener('blur', endPeek);
   }
 
+  // Lightweight periodic sweep to catch any async React placeholder -> img transitions
+  function startSafetySweep() {
+    setInterval(() => {
+      if (!isActiveOnCurrentRoute() || isAltPeeking) return;
+      const imgs = document.querySelectorAll('img[src*="cards.scryfall.io"]');
+      for (const img of imgs) {
+        processImg(img);
+      }
+    }, 1500);
+  }
+
   // =========================================================================
   // 7. Compact Floating Control Panel (Shadow DOM isolated)
   // =========================================================================
@@ -794,7 +961,8 @@
   function createFloatingUI() {
     const host = document.createElement('div');
     host.id = 'tcg-arena-mtgch-ui-host';
-    host.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:2147483640;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;';
+    host.style.cssText =
+      'position:fixed;right:14px;bottom:14px;z-index:2147483640;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;';
     document.body.appendChild(host);
 
     const shadow = host.attachShadow({ mode: 'open' });
@@ -824,7 +992,7 @@
         .badge.show { display: inline-block; }
 
         .panel {
-          display: none; width: 272px; padding: 14px;
+          display: none; width: 280px; padding: 14px;
           border-radius: 12px;
           border: 1px solid rgba(255,255,255,0.14);
           background: rgba(17, 21, 30, 0.96); color: #e5e7eb;
@@ -873,7 +1041,7 @@
         <div class="panel" id="panel">
           <div class="title">
             <span>MTG 中文卡图</span>
-            <small>MTGCH v2</small>
+            <small>v1.1.0 · MTGCH</small>
           </div>
 
           <div class="row">
@@ -908,9 +1076,9 @@
           </div>
 
           <div class="stats">
-            <div><b id="st-replaced">0</b><span>本页已替换</span></div>
+            <div><b id="st-replaced">0/0</b><span>本页已替换</span></div>
             <div><b id="st-cached">0</b><span>本地已缓存</span></div>
-            <div><b id="st-queue">0</b><span>查询队列</span></div>
+            <div><b id="st-queue">0</b><span>查询中</span></div>
           </div>
 
           <div class="actions">
@@ -918,7 +1086,7 @@
             <button class="btn danger" id="btn-clear">清空缓存</button>
           </div>
 
-          <div class="hint">仅本地替换卡图，不影响联机同步。</div>
+          <div class="hint">仅本地替换卡图，不影响联机同步。请保持网站语言为 English。</div>
         </div>
 
         <button class="fab" id="fab" title="点击打开 MTG 中文卡图设置">
@@ -952,14 +1120,14 @@
     optEnabled.addEventListener('change', () => {
       saveSettings({ enabled: optEnabled.checked });
       reapplyAllTrackedImages();
-      if (settings.enabled) scanAllImages(false);
+      if (settings.enabled) scanAllImages();
       updateUIStats();
     });
 
     optScope.addEventListener('change', () => {
       saveSettings({ scope: optScope.value });
       reapplyAllTrackedImages();
-      if (isActiveOnCurrentRoute()) scanAllImages(false);
+      if (isActiveOnCurrentRoute()) scanAllImages();
       updateUIStats();
     });
 
@@ -983,12 +1151,12 @@
     });
 
     $('btn-rescan').addEventListener('click', () => {
-      scanAllImages(true);
+      cooldownUntil.clear();
+      scanAllImages();
     });
 
     $('btn-clear').addEventListener('click', async () => {
       await dbClear();
-      // Restore originals then re-fetch if active
       const imgs = document.querySelectorAll('img[data-mtgch-orig-src]');
       for (const img of imgs) {
         const orig = img.dataset.mtgchOrigSrc;
@@ -996,7 +1164,8 @@
         delete img.dataset.mtgchFailedSrc;
         if (orig) img.src = orig;
       }
-      if (isActiveOnCurrentRoute()) scanAllImages(false);
+      recountReplaced();
+      if (isActiveOnCurrentRoute()) scanAllImages();
     });
 
     uiRefs = {
@@ -1015,14 +1184,14 @@
   function updateUIStats() {
     if (!uiRefs) return;
     const active = isActiveOnCurrentRoute();
-    const pending = requestQueue.length + activeRequests;
+    const pending = inFlightIds.size;
 
     uiRefs.fabDot.className = 'dot' + (isAltPeeking ? ' peek' : active ? '' : ' off');
     uiRefs.fabLabel.textContent = isAltPeeking ? 'EN(预览)' : active ? '中' : 'EN';
     uiRefs.fabBadge.textContent = String(pending);
     uiRefs.fabBadge.className = 'badge' + (pending > 0 ? ' show' : '');
 
-    uiRefs.stReplaced.textContent = String(replacedOnPage);
+    uiRefs.stReplaced.textContent = `${replacedOnPage}/${totalCardsOnPage}`;
     uiRefs.stCached.textContent = String(cachedCount);
     uiRefs.stQueue.textContent = String(pending);
     uiRefs.optEnabled.checked = settings.enabled;
@@ -1033,7 +1202,7 @@
     GM_registerMenuCommand('切换中文卡图开关', () => {
       saveSettings({ enabled: !settings.enabled });
       reapplyAllTrackedImages();
-      if (settings.enabled) scanAllImages(false);
+      if (settings.enabled) scanAllImages();
       updateUIStats();
     });
     GM_registerMenuCommand('清空中文卡图本地缓存', () => {
@@ -1058,7 +1227,8 @@
       attributeFilter: ['src'],
     });
 
-    scanAllImages(false);
+    scanAllImages();
+    startSafetySweep();
   }
 
   if (document.body) {
