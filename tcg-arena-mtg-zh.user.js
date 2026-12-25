@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TCG Arena MTG 中文卡图替换 (MTGCH)
 // @namespace    https://github.com/claydeck/tcg-arena-mtg-zh
-// @version      1.2.0
+// @version      1.2.1
 // @description  通过 MTGCH (大学院废墟) v2 批量 API 将 tcg-arena.fr 上的万智牌卡图快速替换为简体中文卡图，并在请求前拦截 cards.scryfall.io、全量切换至 MTGCH 图床（含英文镜像加速，解决中国大陆直连加载不出卡图的问题）。
 // @author       claydeck
 // @license      MIT
@@ -1164,14 +1164,22 @@
   }
 
   function setupAltPeek() {
-    window.addEventListener('keydown', (e) => {
-      if (!settings.altPeek || !isChineseActiveOnCurrentRoute()) return;
-      if (e.key === 'Alt' && !isAltPeeking) {
-        isAltPeeking = true;
-        reapplyAllTrackedImages();
-        updateUIStats();
-      }
-    });
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (!settings.altPeek || !isChineseActiveOnCurrentRoute()) return;
+        if (e.key === 'Alt' && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+          // Prevent Windows Chrome/Edge from moving focus to the browser menu bar on Alt release
+          e.preventDefault();
+          if (!isAltPeeking) {
+            isAltPeeking = true;
+            reapplyAllTrackedImages();
+            updateUIStats();
+          }
+        }
+      },
+      true
+    );
 
     const endPeek = () => {
       if (!isAltPeeking) return;
@@ -1180,9 +1188,16 @@
       updateUIStats();
     };
 
-    window.addEventListener('keyup', (e) => {
-      if (e.key === 'Alt') endPeek();
-    });
+    window.addEventListener(
+      'keyup',
+      (e) => {
+        if (e.key === 'Alt' && isAltPeeking) {
+          e.preventDefault();
+          endPeek();
+        }
+      },
+      true
+    );
     window.addEventListener('blur', endPeek);
   }
 
@@ -1284,7 +1299,7 @@
         <div class="panel" id="panel">
           <div class="title">
             <span>MTG 中文卡图</span>
-            <small>v1.2.0 · MTGCH</small>
+            <small>v1.2.1 · MTGCH</small>
           </div>
 
           <div class="row">
